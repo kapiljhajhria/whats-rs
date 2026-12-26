@@ -12,6 +12,7 @@ const PLAN: MediaPlan = {
   ffplay: HANGING_TOOL,
   audio: { format: 'dshow', input: 'audio=Microphone' },
   video: { format: 'dshow', input: 'video=Camera' },
+  encoder: 'libopenh264',
 };
 
 class FakeCall extends EventEmitter {

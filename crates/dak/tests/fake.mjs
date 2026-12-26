@@ -58,6 +58,7 @@ createInterface({ input: process.stdin }).on('line', l => {
   }
   if (method === 'callVideo') {
     say({ id, ok: null });
+    if (params.id === 'nocam') say({ event: 'callProblem', id: params.id, text: 'Your camera could not be used.' });
     say({ event: 'call', call: { id: params.id, chat: '1@s.whatsapp.net', direction: 'outgoing', group: false, video: true, videoOn: !!params.on, muted: false, phase: 'active' } });
     return;
   }

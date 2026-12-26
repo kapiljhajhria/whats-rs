@@ -1510,7 +1510,9 @@ impl App {
         if self.problem.is_some() && self.problem != trouble {
             self.problems += 1;
             let n = self.problems;
-            task = Task::batch([task, Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(7)).await }, move |()| Message::Settled(n))]);
+            // Longer ones, such as what to check in the system's settings, need time to read.
+            let seconds = self.problem.as_ref().map_or(7, |s| (s.len() as u64 / 14).clamp(7, 20));
+            task = Task::batch([task, Task::perform(async move { tokio::time::sleep(std::time::Duration::from_secs(seconds)).await }, move |()| Message::Settled(n))]);
         }
         // What just closed fades out first.
         if self.menu.is_some() {

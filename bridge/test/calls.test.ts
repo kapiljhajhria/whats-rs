@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { Readable } from 'node:stream';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { createCallManager } from 'baileys-voip';
 import type { WASocket } from 'baileys';
 import { CallCenter } from '../src/calls.ts';
 import type { CallManagerLike, MediaLike } from '../src/calls.ts';
 import {
-  JpegSplitter, audioCaptureArgs, parseAvfoundationDevices, parseDshowDevices, playbackArgs, previewEncodeArgs, remoteVideoArgs, videoCaptureArgs,
+  FRAME_BYTES, JpegSplitter, MediaSession, audioCaptureArgs, cameraFailure, cameraHint, cameraResource, parseAvfoundationDevices, parseDshowDevices, playbackArgs, previewEncodeArgs, remoteVideoArgs, videoCaptureArgs,
 } from '../src/media.ts';
 import type { MediaPlan } from '../src/media.ts';
 
@@ -94,6 +98,7 @@ class FakeMedia implements MediaLike {
   destroyed = false;
   frames: Buffer[] = [];
   onFrame?: (jpeg: Buffer, source: 'remote' | 'local') => void;
+  onProblem?: (what: string, error?: unknown) => void;
   callId?: string;
   startAudio() { this.audio++ }
   enableVideo() { this.video++; if (this.failVideo) throw this.failVideo; }
@@ -113,11 +118,12 @@ function setup(prepare?: (video: boolean) => Promise<MediaPlan>) {
     emit: e => live.push(e),
     id: jid => jid === LID ? PN : jid,
     prepare: async video => { prepareCalls.push(video); if (prepareError) throw prepareError; return prepare ? prepare(video) : PLAN; },
-    media: (call, _plan, onFrame) => {
+    media: (call, _plan, onFrame, onProblem) => {
       const m = new FakeMedia();
       media.push(m);
       m.frames = [];
       m.onFrame = onFrame;
+      m.onProblem = onProblem;
       m.callId = call.id;
       return m;
     },
@@ -405,6 +411,106 @@ test('a failed camera turn-on is reported and leaves the voice call running', as
   assert.equal(lastCall(live).phase, 'active');
   assert.equal(lastCall(live).videoOn, false);
   assert.equal(call.videoCalls.length, 0);
+});
+
+test('a camera failing during a call tells the user what to check and stops our video for the other side', async () => {
+  const { manager, center, live, media } = setup();
+  await center.place({ chat: PN, video: true });
+  manager.call.videoEnabled = true;
+  manager.call.setStatus('active');
+  assert.equal(lastCall(live).videoOn, true);
+  media[0]!.onProblem!('self view', new Error('x'));
+  assert.equal(live.filter(e => e.event === 'callProblem').length, 0, 'only a lost camera is worth a notice');
+  media[0]!.onProblem!('camera', new Error('denied'));
+  assert.equal(lastCall(live).videoOn, false);
+  assert.equal(lastCall(live).phase, 'active', 'the call goes on without video');
+  assert.equal(media[0]!.disabled, 1);
+  assert.deepEqual(manager.call.videoCalls, ['stop']);
+  const problems = live.filter(e => e.event === 'callProblem');
+  assert.equal(problems.length, 1);
+  assert.ok(problems[0].text.includes(cameraHint()));
+  await center.video({ id: 'C1', on: true });
+  assert.deepEqual(manager.call.videoCalls, ['stop', 'resume'], 'video can be tried again');
+
+  const h = setup();
+  await h.center.place({ chat: PN, video: false });
+  h.manager.call.startVideo = async () => { h.media[0]!.onProblem!('camera', new Error('denied')); };
+  await h.center.video({ id: 'C1', on: true });
+  assert.equal(lastCall(h.live).videoOn, false, 'a camera failing while the other side is asked stays off');
+});
+
+test('the log says why the camera was lost, without naming the device', () => {
+  const why = cameraFailure('[dshow @ 0001] Could not run graph (sometimes caused by a device already in use by other application)\r\nError opening input file video=HP Camera.\r\n', 1, 'video=HP Camera');
+  assert.equal(why, 'FFmpeg exit 1; Could not run graph (sometimes caused by a device already in use by other application); Error opening input file camera.');
+});
+
+test('the camera hint names the settings of each system', () => {
+  assert.match(cameraHint('win32'), /turn video on again.*Windows Settings.*desktop apps/);
+  assert.match(cameraHint('darwin'), /System Settings/);
+  assert.match(cameraHint('linux'), /\/dev\/video0/);
+});
+
+const encoders = spawnSync(process.env.FFMPEG_PATH ?? 'ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8' }).stdout ?? '';
+for (const encoder of ['libx264', 'libopenh264'] as const) {
+  test(`camera frames become H.264 with ${encoder}, with a keyframe when asked`, { skip: !encoders.includes(` ${encoder} `) && 'not in this FFmpeg' }, async () => {
+    const stream = new PassThrough();
+    const resource = cameraResource(stream, encoder);
+    const keys: boolean[] = [];
+    try {
+      const end = Date.now() + 20_000;
+      while (keys.length < 20) {
+        assert.ok(Date.now() < end && !resource.error, `stalled after ${keys.length} pictures: ${resource.error?.message ?? 'no error'}`);
+        if (stream.readableLength + stream.writableLength < FRAME_BYTES) stream.write(Buffer.alloc(FRAME_BYTES, 100 + keys.length));
+        const frame = resource.read();
+        if (frame) { keys.push(frame.keyframe); if (keys.length === 5) resource.requestKeyframe(); }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    } finally { resource.destroy(); }
+    assert.equal(keys[0], true);
+    assert.ok(keys.slice(5, 14).includes(true), 'a requested keyframe comes soon');
+  });
+}
+
+test('a camera that drops out before its first picture is reopened, and reported only if it keeps failing', { skip: !encoders.includes(' libopenh264 ') && !encoders.includes(' libx264 ') && 'no usable FFmpeg' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dak-camera-'));
+  // Stands in for a camera: opening it fails until the file exists.
+  const input = join(dir, 'camera.y4m');
+  const ffmpeg = process.env.FFMPEG_PATH ?? 'ffmpeg';
+  const sessions: MediaSession[] = [];
+  // A connected call, which keeps taking pictures.
+  const sink = { ready: () => true, writeVideoFrame() {} };
+  const session = (events: string[]) => {
+    const made = new MediaSession({
+      call: Object.assign(new FakeCall(), { subscribe: (player: any) => { player.subscribe(sink); return { unsubscribe: () => player.unsubscribe(sink) }; } }) as any,
+      plan: { ...PLAN, ffmpeg, video: { format: 'yuv4mpegpipe' as any, input }, encoder: encoders.includes(' libx264 ') ? 'libx264' : 'libopenh264' },
+      onFrame: (_jpeg, source) => events.push(source),
+      onProblem: what => events.push(`problem: ${what}`),
+    });
+    sessions.push(made);
+    return made;
+  };
+  const first = async (events: string[]) => {
+    for (const end = Date.now() + 9_000; !events.length && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20));
+    return events[0];
+  };
+  try {
+    const failing: string[] = [];
+    const broken = session(failing);
+    broken.enableVideo();
+    assert.equal(await first(failing), 'problem: camera');
+    assert.ok(!existsSync(input));
+
+    const events: string[] = [];
+    const media = session(events);
+    media.enableVideo();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(spawnSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=320x180:r=15:d=4', '-pix_fmt', 'yuv420p', '-f', 'yuv4mpegpipe', input]).status, 0);
+    assert.equal(await first(events), 'local', 'a second try gives the self-view without a notice');
+  } finally {
+    for (const made of sessions) made.destroy();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 test('hanging up while an answer is still being set up hangs the call up instead of starting media', async () => {

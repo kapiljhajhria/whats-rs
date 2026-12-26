@@ -13,9 +13,9 @@ import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import {
-  StreamType, VideoStreamType,
+  StreamType, VideoResource, VideoStreamType,
   createAudioPlayer, createAudioResource, createVideoPlayer, createVideoResource,
-  type AudioPlayer, type AudioResource, type Call as VoipCall, type ReceivedVideoFrame, type VideoPlayer, type VideoResource,
+  type AudioPlayer, type AudioResource, type Call as VoipCall, type ReceivedVideoFrame, type VideoPlayer,
 } from 'baileys-voip';
 import { log } from './log.ts';
 
@@ -31,8 +31,13 @@ const PREVIEW_W = 320;
 const PREVIEW_H = 180;
 const PREVIEW_EVERY = 3;
 const PREVIEW_GAP_MS = 110;
-const FRAME_BYTES = VIDEO_W * VIDEO_H * 3 / 2;
+export const FRAME_BYTES = VIDEO_W * VIDEO_H * 3 / 2;
 const DEVICE_TTL_MS = 30_000;
+/** A camera that opened but gives no picture by now is blocked or in use. */
+const CAMERA_WAIT_MS = 10_000;
+/** Windows cameras can drop out with an I/O error when first woken, and work right after. */
+const CAMERA_TRIES = 3;
+const CAMERA_RETRY_MS = 500;
 
 export interface InputSpec {
   /** FFmpeg input format: dshow, avfoundation, pulse, alsa or v4l2. */
@@ -47,9 +52,34 @@ export interface MediaPlan {
   audio: InputSpec;
   /** Present when the call may send video. */
   video?: InputSpec;
+  /** The FFmpeg encoder for our video. Absent when this FFmpeg has none we can use. */
+  encoder?: CallEncoder;
 }
 
-interface ToolPaths { ffmpeg: string; ffplay: string }
+/**
+ * Encoders that give one picture out for each one in, which baileys-voip relies on
+ * (h264_mf holds frames back and stalls it). The FFmpeg we ship has only libopenh264.
+ */
+type CallEncoder = 'libx264' | 'libopenh264';
+
+/** What to check when the camera does not work, in the words of this system's settings. */
+export function cameraHint(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return "Close other apps using the camera and turn video on again. If it keeps failing, check that Windows Settings > Privacy & security > Camera has 'Let desktop apps access your camera' on.";
+  if (platform === 'darwin') return 'Close other apps using the camera and turn video on again. If it keeps failing, allow whats-rs in System Settings > Privacy & Security > Camera.';
+  return 'Close other apps using the camera and turn video on again. If it keeps failing, check that your user may open /dev/video0 (often the "video" group).';
+}
+
+/** Why FFmpeg lost the camera, fit for the log: its own words, without the device's name or address. */
+export function cameraFailure(stderr: string, code: number | null, input: string): string {
+  const name = input.replace(/^video=/, '');
+  const lines = stderr.split(/\r?\n/).map(line => line.replaceAll(input, 'camera').replaceAll(name, 'camera').replace(/^\[[^\]]*\]\s*/, '').trim());
+  return `FFmpeg exit ${code}${lines.filter(Boolean).slice(-4).map(line => `; ${line}`).join('')}`;
+}
+
+const noCamera = () => new Error(`No camera was found for video calls. ${cameraHint()}`);
+const noEncoder = () => new Error('This FFmpeg cannot send camera video. Use the one included with whats-rs, or one with libx264 or libopenh264.');
+
+interface ToolPaths { ffmpeg: string; ffplay: string; encoder?: CallEncoder }
 let toolsCache: Promise<ToolPaths> | undefined;
 let deviceCache: { ffmpeg: string; at: number; audio: InputSpec[]; video: InputSpec[] } | undefined;
 
@@ -162,7 +192,9 @@ export function resolveTools(): Promise<ToolPaths> {
     } catch {
       throw new Error('Calls need FFplay, which could not be started. Reinstall whats-rs, or set FFPLAY_PATH.');
     }
-    return { ffmpeg, ffplay };
+    const listed = await run(ffmpeg, ['-hide_banner', '-encoders']).catch(() => undefined);
+    const encoder = (['libx264', 'libopenh264'] as const).find(name => listed?.stdout.includes(` ${name} `));
+    return { ffmpeg, ffplay, ...(encoder ? { encoder } : {}) };
   })();
   toolsCache.catch(() => { toolsCache = undefined; });
   return toolsCache;
@@ -237,13 +269,14 @@ async function findDevices(ffmpeg: string): Promise<{ audio: InputSpec[]; video:
 
 /** Checks tools and picks the default input devices before a call is placed or answered. */
 export async function planMedia(wantsVideo: boolean): Promise<MediaPlan> {
-  const { ffmpeg, ffplay } = await resolveTools();
+  const { ffmpeg, ffplay, encoder } = await resolveTools();
   const devices = await findDevices(ffmpeg);
   const audio = devices.audio[0];
   if (!audio) throw new Error('No microphone was found for calls.');
-  if (wantsVideo && !devices.video[0]) throw new Error('No camera was found for video calls.');
+  if (wantsVideo && !devices.video[0]) throw noCamera();
+  if (wantsVideo && !encoder) throw noEncoder();
   // Keep the camera in a voice call's plan too: the call can be upgraded to video later.
-  return { ffmpeg, ffplay, audio, ...(devices.video[0] ? { video: devices.video[0] } : {}) };
+  return { ffmpeg, ffplay, audio, ...(devices.video[0] ? { video: devices.video[0] } : {}), ...(encoder ? { encoder } : {}) };
 }
 
 export function audioCaptureArgs(plan: MediaPlan): string[] {
@@ -255,13 +288,32 @@ export function audioCaptureArgs(plan: MediaPlan): string[] {
 }
 
 export function videoCaptureArgs(plan: MediaPlan): string[] {
-  if (!plan.video) throw new Error('No camera was found for video calls.');
+  if (!plan.video) throw noCamera();
   const filter = `scale=${VIDEO_W}:${VIDEO_H}:force_original_aspect_ratio=decrease,pad=${VIDEO_W}:${VIDEO_H}:(ow-iw)/2:(oh-ih)/2,fps=${VIDEO_FPS},format=yuv420p`;
   return [
     '-hide_banner', '-loglevel', 'error',
     '-f', plan.video.format, '-i', plan.video.input,
     '-an', '-vf', filter, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1',
   ];
+}
+
+/** baileys-voip's own encoder arguments need libx264; these do the same with libopenh264. */
+export function openh264Args(): string[] {
+  return [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${VIDEO_W}x${VIDEO_H}`, '-r', String(VIDEO_FPS), '-i', 'pipe:0',
+    '-an', '-c:v', 'libopenh264', '-profile:v', 'constrained_baseline', '-rc_mode', 'bitrate', '-allow_skip_frames', '0',
+    '-g', String(VIDEO_FPS * 2), '-b:v', String(VIDEO_BITRATE), '-maxrate', String(VIDEO_BITRATE),
+    '-bsf:v', 'h264_metadata=aud=insert', '-fps_mode', 'passthrough', '-f', 'h264', 'pipe:1',
+  ];
+}
+
+/** Turns raw camera frames into the H.264 a call sends. */
+export function cameraResource(stream: Readable, encoder: CallEncoder): VideoResource {
+  const size = { width: VIDEO_W, height: VIDEO_H, fps: VIDEO_FPS };
+  return encoder === 'libx264'
+    ? createVideoResource(stream, { ...size, inputType: VideoStreamType.Raw, bitrate: VIDEO_BITRATE })
+    : new VideoResource(stream, { ...size, metadata: undefined, encoderArgs: openh264Args() });
 }
 
 export function playbackArgs(): string[] {
@@ -309,6 +361,7 @@ interface MediaSessionOptions {
   call: VoipCall;
   plan: MediaPlan;
   onFrame?: (jpeg: Buffer, source: FrameSource) => void;
+  /** `camera` and `video` (its encoder) mean our video stopped. */
   onProblem?: (what: string, error?: unknown) => void;
 }
 
@@ -328,6 +381,7 @@ export class MediaSession {
   #incoming?: Readable;
   #speaker?: ChildProcess;
   #cam?: ChildProcess;
+  #camTimer?: NodeJS.Timeout;
   #camStream?: PassThrough;
   #videoPlayer?: VideoPlayer;
   #videoResource?: VideoResource;
@@ -425,30 +479,52 @@ export class MediaSession {
     incoming.pipe(speaker.stdin!);
   }
 
-  /** Starts the camera and feeds it to the call. Throws when there is no camera. */
-  enableVideo() {
-    if (this.#destroyed || this.#videoPlayer) return;
-    if (!this.#plan.video) throw new Error('No camera was found for video calls.');
+  /** Feeds the camera to `stream`, reopening it when it drops out before its first picture. */
+  #openCamera(stream: PassThrough, tries: number) {
+    log('info', 'call camera: opening');
+    const input = this.#plan.video!.input;
+    const asked = performance.now();
     const cam = this.#spawn(this.#plan.ffmpeg, videoCaptureArgs(this.#plan), ['ignore', 'pipe', 'pipe']);
     this.#cam = cam;
-    const stream = new PassThrough();
-    this.#camStream = stream;
+    let gavePicture = false;
     let camErr = '';
     cam.stderr!.on('data', d => { camErr = (camErr + String(d)).slice(-2_000); });
-    cam.stdout!.pipe(stream);
+    cam.stdout!.once('data', () => {
+      gavePicture = true;
+      clearTimeout(this.#camTimer);
+      log('info', `call camera: opened, first picture after ${Math.round(performance.now() - asked)} ms`);
+    });
+    cam.stdout!.pipe(stream, { end: false });
     cam.once('error', error => {
       if (this.#cam !== cam) return;
       this.#problem('camera', error);
       stream.destroy(error);
     });
     cam.once('close', code => {
-      if (this.#cam !== cam) return;
-      if (code && code !== 0) this.#problem('camera', new Error(camErr.trim() || `FFmpeg exited with ${code}`));
+      if (this.#cam !== cam || stream.destroyed) return;
+      log('warn', `call camera: stopped after ${Math.round(performance.now() - asked)} ms; ${cameraFailure(camErr, code, input)}`);
+      if (!gavePicture && tries > 1) {
+        setTimeout(() => { if (this.#cam === cam && !stream.destroyed) this.#openCamera(stream, tries - 1); }, CAMERA_RETRY_MS);
+        return;
+      }
+      this.#problem('camera', new Error(camErr.trim() || `FFmpeg exited with ${code}`));
       stream.end();
     });
-    const resource = createVideoResource(stream, {
-      width: VIDEO_W, height: VIDEO_H, fps: VIDEO_FPS, inputType: VideoStreamType.Raw, bitrate: VIDEO_BITRATE,
-    });
+  }
+
+  /** Starts the camera and feeds it to the call. Throws when there is no camera. */
+  enableVideo() {
+    if (this.#destroyed || this.#videoPlayer) return;
+    if (!this.#plan.video) throw noCamera();
+    if (!this.#plan.encoder) throw noEncoder();
+    const stream = new PassThrough();
+    this.#camStream = stream;
+    this.#camTimer = setTimeout(() => {
+      log('warn', `call camera: no picture after ${CAMERA_WAIT_MS / 1000} s`);
+      this.#problem('camera', new Error('no picture'));
+    }, CAMERA_WAIT_MS);
+    this.#openCamera(stream, CAMERA_TRIES);
+    const resource = cameraResource(stream, this.#plan.encoder);
     // A second, lighter FFmpeg turns sampled raw frames into a small self-view.
     const preview = this.#spawn(this.#plan.ffmpeg, previewEncodeArgs(), ['pipe', 'pipe', 'pipe']);
     this.#preview = preview;
@@ -489,7 +565,7 @@ export class MediaSession {
       }
     });
     const player = createVideoPlayer({ behaviors: { noSubscriber: 'pause' } });
-    player.on('error', error => this.#problem('video', error));
+    player.on('error', error => { if (this.#videoPlayer === player) this.#problem('video', error); });
     this.#videoResource = resource;
     this.#videoPlayer = player;
     this.#videoSub = this.#call.subscribe(player);
@@ -505,6 +581,7 @@ export class MediaSession {
   }
 
   disableVideo() {
+    clearTimeout(this.#camTimer);
     try { this.#videoPlayer?.stop(); } catch {}
     try { this.#videoSub?.unsubscribe(); } catch {}
     this.#videoSub = undefined;
@@ -581,6 +658,7 @@ export class MediaSession {
   destroy() {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    clearTimeout(this.#camTimer);
     try { this.#player?.stop(); } catch {}
     try { this.#audioSub?.unsubscribe(); } catch {}
     this.#player = undefined;

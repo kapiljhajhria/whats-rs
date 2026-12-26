@@ -269,6 +269,8 @@ pub enum Event {
     Call { call: CallInfo },
     /// `stream` is "local" for our camera's self-view, otherwise the other side's video.
     CallVideo { id: String, jpeg: String, #[serde(default)] stream: String },
+    /// Something in a running call stopped working; `text` is for the user.
+    CallProblem { text: String },
     #[serde(other)]
     Unknown,
 }
@@ -329,6 +331,8 @@ mod tests {
         let frame = r#"{"event":"callVideo","id":"C1","jpeg":"AQID"}"#;
         let Ok(Line::Event { event: Event::CallVideo { id, jpeg, stream }, .. }) = parse(frame) else { panic!("frame must parse") };
         assert_eq!((id.as_str(), jpeg.as_str(), stream.as_str()), ("C1", "AQID", ""));
+        let problem = r#"{"event":"callProblem","id":"C1","text":"Your camera could not be used."}"#;
+        assert!(matches!(parse(problem), Ok(Line::Event { event: Event::CallProblem { text }, .. }) if text == "Your camera could not be used."));
         let local = r#"{"event":"callVideo","id":"C1","stream":"local","jpeg":"AQID"}"#;
         assert!(matches!(parse(local), Ok(Line::Event { event: Event::CallVideo { stream, .. }, .. }) if stream == "local"));
         let waiting = r#"{"event":"call","call":{"id":"L1","direction":"outgoing","phase":"waiting"}}"#;

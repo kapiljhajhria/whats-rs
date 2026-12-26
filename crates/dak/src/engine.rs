@@ -501,6 +501,7 @@ impl Engine {
                 self.calling = call.phase != CallPhase::Ended;
                 self.tell(Update::Call(call));
             }
+            Event::CallProblem { text } => self.tell(Update::Problem(text)),
             Event::CallVideo { id, jpeg, stream } => {
                 use base64::Engine as _;
                 // A malformed or oversized frame must not take memory or UI down.

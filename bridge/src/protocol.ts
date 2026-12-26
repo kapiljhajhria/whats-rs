@@ -132,7 +132,9 @@ export type LiveEvent =
   /** A call appeared, changed phase, or ended. */
   | { event: 'call'; call: CallInfo }
   /** One JPEG picture: the other side's video, or our camera for the self-view. */
-  | { event: 'callVideo'; id: string; stream: 'remote' | 'local'; jpeg: string };
+  | { event: 'callVideo'; id: string; stream: 'remote' | 'local'; jpeg: string }
+  /** Something in a running call stopped working. `text` is shown to the user. */
+  | { event: 'callProblem'; id: string; text: string };
 
 export type Outgoing =
   | (DurableEvent & { seq: number })

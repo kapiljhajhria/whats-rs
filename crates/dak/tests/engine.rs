@@ -218,6 +218,15 @@ fn a_bridge_lost_mid_call_reports_the_call_lost() {
 }
 
 #[test]
+fn a_camera_failing_mid_call_is_shown() {
+    let mut r = rig("good");
+    r.open();
+    r.commands.send(Command::VideoCall { id: "nocam".into(), on: true }).unwrap();
+    r.until("camera problem", |u| matches!(u, Update::Problem(s) if s == "Your camera could not be used."));
+    r.stop();
+}
+
+#[test]
 fn presence_and_watches_flow_through_the_bridge() {
     let mut r = rig("good");
     r.open();

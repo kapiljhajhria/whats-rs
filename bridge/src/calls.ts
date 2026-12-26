@@ -6,7 +6,7 @@
 import { createCallManager } from 'baileys-voip';
 import type { Call as VoipCall, CallEndReason, CallManager } from 'baileys-voip';
 import { log } from './log.ts';
-import { MediaSession, planMedia } from './media.ts';
+import { MediaSession, cameraHint, planMedia } from './media.ts';
 import type { FrameSource, MediaPlan } from './media.ts';
 import type { CallInfo, CallPhase, LiveEvent } from './protocol.ts';
 
@@ -473,9 +473,10 @@ export class CallCenter {
       if (tracked.info.upgrade) await call.acceptVideo();
       else if (tracked.videoStopped) await call.resumeVideo();
       else await call.startVideo();
-      tracked.videoStopped = false;
+      // The camera can fail while the other side is being asked, which stops the video again.
+      tracked.videoStopped = !call.videoEnabled;
       // startVideo asks the other side; if they decline, peerVideo undoes this.
-      tracked.pendingUpgrade = asking;
+      tracked.pendingUpgrade = asking && call.videoEnabled;
       tracked.info.videoOn = call.videoEnabled;
       tracked.info.upgrade = false;
       this.#emitCall(tracked);
@@ -583,7 +584,10 @@ export class CallCenter {
           if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return;
           this.#emit({ event: 'callVideo', id: tracked.call.id, stream: source, jpeg: jpeg.toString('base64') });
         },
-        (what, error) => log('warn', `call ${what}`, error),
+        (what, error) => {
+          log('warn', `call ${what}`, error);
+          if (what === 'camera' || what === 'video') this.#cameraFailed(tracked, what);
+        },
       );
     } catch (error) {
       log('warn', 'starting call media', error);
@@ -602,9 +606,30 @@ export class CallCenter {
     };
     attempt('audio', () => media.startAudio());
     if (video) {
-      attempt('camera', () => media.enableVideo());
+      try {
+        void Promise.resolve(media.enableVideo()).catch(error => { log('warn', 'call camera', error); this.#cameraFailed(tracked, 'camera'); });
+      } catch (error) {
+        log('warn', 'call camera', error);
+        this.#cameraFailed(tracked, 'camera');
+      }
       attempt('remote video', () => media.watchRemoteVideo());
     }
+  }
+
+  /** Our video stopped by itself: say so, and tell the other side instead of leaving a frozen picture. */
+  #cameraFailed(tracked: Tracked, what: 'camera' | 'video') {
+    if (this.#destroyed || this.#calls.get(tracked.call.id) !== tracked) return;
+    tracked.media?.disableVideo();
+    // Also cancels a start that is still on its way.
+    void tracked.call.stopVideo().catch(error => log('warn', 'stopping failed camera', error));
+    tracked.videoStopped = true;
+    tracked.pendingUpgrade = false;
+    tracked.info.videoOn = false;
+    this.#emitCall(tracked);
+    this.#emit({
+      event: 'callProblem', id: tracked.call.id,
+      text: what === 'camera' ? `Your camera could not be used. ${cameraHint()}` : 'Your camera works, but its video could not be sent. Turn video on again to retry.',
+    });
   }
 
   #changed(tracked: Tracked) {
