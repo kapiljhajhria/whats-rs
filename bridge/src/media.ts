@@ -279,7 +279,7 @@ export function previewEncodeArgs(): string[] {
   ];
 }
 
-/** Normalizes a sender's reported orientation to 0, 90, 180 or 270 degrees clockwise. */
+/** Normalizes a sender's reported orientation to 0, 90, 180 or 270 degrees. */
 export function orientationDegrees(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return (((Math.round(value / 90) % 4) + 4) % 4) * 90;
@@ -290,10 +290,13 @@ export function orientationDegrees(value: number): number {
  * rotation its sender reported (a phone held in portrait sends landscape-coded
  * frames with a 90/270 degree hint), swap its displayed width and height for a
  * quarter turn, and keep that displayed aspect ratio. No padding to 16:9.
+ *
+ * baileys-voip calls the value clockwise, but WhatsApp's engine shows 90 as
+ * Rotate270 and 270 as Rotate90: it is how far to turn the frame counterclockwise.
  */
 export function remoteVideoArgs(plan: MediaPlan, orientation = 0): string[] {
   const turn = orientationDegrees(orientation);
-  const rotate = turn === 90 ? 'transpose=1,' : turn === 270 ? 'transpose=2,' : turn === 180 ? 'hflip,vflip,' : '';
+  const rotate = turn === 90 ? 'transpose=cclock,' : turn === 270 ? 'transpose=clock,' : turn === 180 ? 'hflip,vflip,' : '';
   const filter = `${rotate}scale=${REMOTE_MAX}:${REMOTE_MAX}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuvj420p`;
   // No `-fflags nobuffer` here: it drops the H.264 access units that carry the SPS/PPS.
   return [

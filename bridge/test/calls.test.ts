@@ -597,11 +597,12 @@ test('remote video follows the sender orientation and keeps its rotated aspect r
   assert.match(upright, /scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2/);
   assert.ok(!upright.includes('pad='), 'portrait video must not be padded into a landscape canvas');
   assert.ok(!upright.includes('transpose'));
-  assert.match(args(90), /transpose=1,scale=/);
+  // WhatsApp's own engine shows wire value 1 (90) as Rotate270 and 3 (270) as Rotate90.
+  assert.match(args(90), /transpose=cclock,scale=/);
   assert.match(args(180), /hflip,vflip,scale=/);
-  assert.match(args(270), /transpose=2,scale=/);
-  assert.match(args(-90), /transpose=2,scale=/, 'negative quarter turns wrap around');
-  assert.match(args(450), /transpose=1,scale=/, 'whole turns wrap around');
+  assert.match(args(270), /transpose=clock,scale=/);
+  assert.match(args(-90), /transpose=clock,scale=/, 'negative quarter turns wrap around');
+  assert.match(args(450), /transpose=cclock,scale=/, 'whole turns wrap around');
 });
 
 test('JpegSplitter returns whole pictures across chunk boundaries and ignores garbage', () => {
